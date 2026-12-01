@@ -1,307 +1,324 @@
+
 import builtins
 import html
 import queue
 import re
 import threading
 import time
-import traceback
 import types
 import uuid
 from pathlib import Path
 
 from flask import Flask, redirect, render_template, request, session
 
+# Create the Flask application.
 app = Flask(__name__)
+
+# Used by Flask to keep track of each user's game session.
 app.secret_key = "dev-secret-change-me"
 
+# Find the original blackjack game file in the same folder as this file.
 GAME_FILE = Path(__file__).with_name("blackjack_game.py")
+
+# Used to identify and remove the terminal color codes printed by the game.
 ANSI = re.compile(r"\x1b\[(\d+)m")
-BLANK_LINES = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)*")
-FLIP = "flips his hidden card: the "
+
+# Convert full card names into shorter labels for the webpage.
 RANKS = {"Ace": "A", "King": "K", "Queen": "Q", "Jack": "J"}
 SUITS = {"Hearts": "♥", "Diamonds": "♦", "Clubs": "♣", "Spades": "♠"}
 
+# Stores the active game sessions using their unique IDs.
 games = {}
 
 
-class GameStopped(BaseException):
-    pass
-
-
 class GameSession:
-    """Runs blackjack_game.py in a background thread. print() goes to the page, input() comes from the form.
+    """
+    Runs the original blackjack game in a background thread.
 
-    The game's time.sleep() calls (its typewriter pauses) are recorded instead of slept, so the page
-    can replay the same typing speed with CSS.
+    It also connects the game's print() and input() functions
+    to the browser so the player can interact with the game.
     """
 
     def __init__(self):
+        # Stores all text printed by the original game.
         self.output = []
-        self.times = []
-        self.inputs = queue.Queue()
-        self.lock = threading.Lock()
-        self.prompts = 0
+
+        # Queue used to send answers from the browser to the game.
+        self.answers = queue.Queue()
+
+        # Tracks whether the game is waiting for player input.
         self.waiting = False
+
+        # Tracks whether the game has finished running.
         self.finished = False
-        self.mark = 0
-        self.clock = 0.0
+
+        # Stores the player's most recent answer for the webpage.
         self.last_answer = None
-        self.cards = {"player": [], "dealer": []}
-        self.gens = {"player": 0, "dealer": 0}
+
+        # Stores the original game's variables and objects while it runs.
         self.namespace = {}
-        self.time_module = types.SimpleNamespace(
-            **{k: getattr(time, k) for k in dir(time) if not k.startswith("_")}
-        )
-        self.time_module.sleep = self._sleep
-        self.thread = threading.Thread(target=self._run, daemon=True)
+
+        # The original game uses time.sleep() for typing effects.
+        # This replaces those delays so the browser does not have to wait.
+        self.time_module = types.SimpleNamespace(sleep=lambda seconds: None)
+
+        # Run the original game in a separate thread so Flask can
+        # continue responding to browser requests while the game waits.
+        self.thread = threading.Thread(target=self.run_game, daemon=True)
         self.thread.start()
 
-    def text(self, since=0):
-        with self.lock:
-            return "".join(self.output[since:])
+    # Capture text printed by the original game instead of displaying it
+    # in the server's terminal.
+    def print_to_page(self, *args, sep=" ", end="\n", **kwargs):
+        self.output.append(sep.join(str(arg) for arg in args) + end)
 
-    def step(self):
-        """Characters printed since the last answer, each with the moment it should appear."""
-        with self.lock:
-            return [(ch, t) for text, t in zip(self.output[self.mark:], self.times[self.mark:]) for ch in text]
-
-    def send(self, line):
-        prompts = self.prompts
-        self.inputs.put(line)
-        self.wait_for_prompt(after=prompts)
-
-    def wait_for_prompt(self, after=-1, timeout=30):
-        end = time.time() + timeout
-        while not self.finished and not (self.waiting and self.prompts > after) and time.time() < end:
-            time.sleep(0.02)
-
-    def stop(self):
-        self.inputs.put(None)
-
-    def _sleep(self, seconds):
-        self.clock += seconds
-
-    def _track_cards(self):
-        """Remembers when each card entered and left a hand, so the page can show cards as they're drawn."""
-        for name, entries in self.cards.items():
-            hand = getattr(self.namespace.get(name), "hand", [])
-            live = [e for e in entries if e["end"] is None]
-            for e in live:
-                if not any(c is e["card"] for c in hand):
-                    e["end"] = self.clock
-            live = [e for e in live if e["end"] is None]
-            if not live and hand:
-                self.gens[name] += 1
-            for card in hand:
-                if not any(e["card"] is card for e in live):
-                    entries.append({"card": card, "start": self.clock, "end": None, "gen": self.gens[name]})
-
-    def _print(self, *args, sep=" ", end="\n", file=None, flush=False):
-        self._track_cards()
-        with self.lock:
-            self.output.append(sep.join(str(a) for a in args) + end)
-            self.times.append(self.clock)
-
-    def _input(self, prompt=""):
+    # Replace the original game's input() function.
+    # This waits for the player to submit an answer through the webpage.
+    def get_browser_input(self, prompt=""):
         if prompt:
-            self._print(prompt, end="")
-        self._track_cards()
-        self.prompts += 1
-        self.waiting = True
-        line = self.inputs.get()
-        self.waiting = False
-        if line is None:
-            raise GameStopped
-        self._print(line)
-        self.last_answer = line
-        self.mark = len(self.output)
-        self.clock = 0.0
-        for name, entries in self.cards.items():
-            entries[:] = [dict(e, start=0.0) for e in entries if e["end"] is None]
-        return line
+            self.print_to_page(prompt, end="")
 
-    def _import(self, name, *args, **kwargs):
+        # Pause the game until an answer is submitted from the browser.
+        self.waiting = True
+        answer = self.answers.get()
+        self.waiting = False
+
+        # Stop the game if the session is being closed.
+        if answer is None:
+            raise SystemExit
+
+        # Save the answer and display it in the game log.
+        self.last_answer = answer
+        self.print_to_page(answer)
+
+        return answer
+
+    # Intercept imports of the time module inside the original game.
+    # This allows us to replace time.sleep() with our faster version.
+    def import_module(self, name, *args, **kwargs):
         if name == "time":
             return self.time_module
+
+        # All other modules are imported normally.
         return builtins.__import__(name, *args, **kwargs)
 
-    def _run(self):
-        game_builtins = dict(vars(builtins), print=self._print, input=self._input, __import__=self._import)
-        self.namespace.update({"__builtins__": game_builtins, "__name__": "blackjack_game"})
+    # Starts and runs the original blackjack_game.py file.
+    def run_game(self):
+        # Create a custom version of Python's built-in functions.
+        # Only print(), input(), and importing time are redirected.
+        game_builtins = dict(vars(builtins))
+        game_builtins.update({
+            "print": self.print_to_page,
+            "input": self.get_browser_input,
+            "__import__": self.import_module,
+        })
+
+        # Give the original game its own namespace to store variables.
+        self.namespace.update({
+            "__builtins__": game_builtins,
+            "__name__": "blackjack_game",
+        })
+
         try:
-            exec(compile(GAME_FILE.read_text(), str(GAME_FILE), "exec"), self.namespace)
-        except GameStopped:
-            return
-        except Exception:
-            self._print(f"\n\033[91mThe game crashed:\n{traceback.format_exc()}\033[0m")
+            # Read, compile, and execute the original blackjack game.
+            source = GAME_FILE.read_text()
+            exec(compile(source, str(GAME_FILE), "exec"), self.namespace)
+
+        except SystemExit:
+            # End the session if the game is stopped.
+            pass
+
+        except Exception as error:
+            # Display an error in the game log if something goes wrong.
+            self.print_to_page(f"\nThe game encountered an error: {error}")
+
         finally:
+            # Mark the session as finished when the game stops running.
             self.finished = True
+            self.waiting = False
+
+    # Wait until the game reaches its next input() call or finishes.
+    # This gives Flask time to receive the game's latest output.
+    def wait_for_input(self):
+        for _ in range(1500):
+            if self.finished or self.waiting:
+                break
+
+            time.sleep(0.02)
+
+    # Send the player's browser answer into the game's input queue.
+    def send_answer(self, answer):
+        self.answers.put(answer)
+
+        # Wait for the original game to process the answer.
+        self.wait_for_input()
 
 
-def typed_log(chars):
-    """Turns the step's characters into spans that appear at the game's own typing pace."""
-    raw = "".join(ch for ch, _ in chars)
-    visible, colors, pos = [], [], 0
-    for m in list(ANSI.finditer(raw)) + [None]:
-        stop = m.start() if m else len(raw)
-        visible += [(chars[i][0], chars[i][1], " ".join(colors)) for i in range(pos, stop)]
-        if m:
-            colors = [] if m.group(1) == "0" else colors + [f"c{m.group(1)}"]
-            pos = m.end()
-    text = "".join(ch for ch, _, _ in visible)
-    keep = [True] * len(visible)
-    for m in BLANK_LINES.finditer(text):
-        for i in range(m.start() + 1, m.end() - 1):
-            keep[i] = False
-    visible = [v for v, k in zip(visible, keep) if k]
-    while visible and visible[0][0] == "\n":
-        visible.pop(0)
-    while visible and visible[-1][0] in "\n ":
-        visible.pop()
-    spans = []
-    for ch, t, cls in visible:
-        if spans and spans[-1][1] == t and spans[-1][2] == cls:
-            spans[-1][0] += ch
+# Convert the original game's printed text into HTML.
+# Also removes terminal color codes and replaces them with CSS classes.
+def format_log(text):
+    parts = ANSI.split(text)
+    result = []
+    color = ""
+
+    for index, part in enumerate(parts):
+        # ANSI color codes change the current text color.
+        if index % 2:
+            color = "" if part == "0" else f"c{part}"
+
         else:
-            spans.append([ch, t, cls])
-    body = "".join(
-        f'<span class="ty {cls}" style="--d:{t:.2f}s">{html.escape(text)}</span>' for text, t, cls in spans
-    )
-    return body, (visible[-1][1] if visible else 0.0)
+            # Escape text before displaying it in HTML.
+            escaped = html.escape(part)
 
-
-def anim(*parts):
-    """Inline CSS animation list, e.g. anim(("appear", 1.2), ("vanish", 3.0))."""
-    return ", ".join(f"{name} 0s {delay:.2f}s forwards" for name, delay in parts if delay is not None)
-
-
-def card_view(card, start, end, hidden=False, flip=None):
-    view = {"hidden": hidden, "label": "Hidden card" if hidden else card.name, "flip": flip}
-    view["style"] = anim(("appear", start), ("disappear", end), ("reveal", flip))
-    if not hidden:
-        view.update(
-            rank=RANKS.get(card.rank, card.rank),
-            suit=SUITS.get(card.suit, ""),
-            red=card.suit in ("Hearts", "Diamonds"),
-        )
-    return view
-
-
-def hand_view(game, name, hidden_now, revealed_before, flip):
-    entries = game.cards[name]
-    cardhand = game.namespace["CARDHAND"]
-    gens = []
-    for gen in sorted({e["gen"] for e in entries}):
-        cards = [e for e in entries if e["gen"] == gen]
-        ended = all(e["end"] is not None for e in cards)
-        gen_end = max(e["end"] for e in cards) if ended else None
-        gen_start = min(e["start"] for e in cards)
-        hidden, gen_flip = False, None
-        if name == "dealer" and len(cards) > 1:
-            if flip is not None and gen_start <= flip and (gen_end is None or flip <= gen_end):
-                gen_flip = flip
-            elif not ended:
-                hidden = hidden_now
+            if color:
+                result.append(f'<span class="{color}">{escaped}</span>')
             else:
-                hidden = not revealed_before
-        gens.append({"cards": cards, "end": gen_end, "hidden": hidden, "flip": gen_flip})
+                result.append(escaped)
 
-    def score_at(t):
-        hand = cardhand("")
-        for g in gens:
-            for i, e in enumerate(g["cards"]):
-                if e["start"] <= t and (e["end"] is None or t < e["end"]):
-                    covered = i == 1 and (g["hidden"] or (g["flip"] is not None and t < g["flip"]))
-                    if not covered:
-                        hand.hand.append(e["card"])
-        return hand.score
-
-    moments = sorted({0.0, flip or 0.0} | {e["start"] for e in entries} | {e["end"] for e in entries if e["end"] is not None})
-    scores = []
-    for t in moments:
-        value = score_at(t)
-        if not scores or scores[-1]["value"] != value:
-            scores.append({"value": value, "start": t})
-    for current, following in zip(scores, scores[1:] + [None]):
-        current["style"] = anim(("show", current["start"]), ("vanish", following and following["start"]))
-
-    layers = []
-    for g in gens:
-        cards = []
-        for i, e in enumerate(g["cards"]):
-            if i == 1 and g["hidden"]:
-                cards.append(card_view(e["card"], e["start"], e["end"], hidden=True))
-            else:
-                cards.append(card_view(e["card"], e["start"], e["end"], flip=g["flip"] if i == 1 else None))
-        layers.append({"cards": cards, "style": anim(("vanish", g["end"]))})
-    return {"layers": layers, "scores": scores}
+    return "".join(result)
 
 
-def table_view(game, chars):
-    ns = game.namespace
-    if ns.get("player") is None or ns.get("dealer") is None:
-        return None
-    text = game.text()
-    before = game.text()[: len(text) - len(chars)]
-    eye = bool(ns.get("eoeflag"))
-    hidden_now = text.rfind("draws a hidden card") > text.rfind(FLIP) and not eye
-    revealed_before = before.rfind(FLIP) > before.rfind("draws a hidden card") or eye
-    step_raw = "".join(ch for ch, _ in chars)
-    flip_at = step_raw.rfind(FLIP)
-    flip = chars[flip_at + len(FLIP)][1] if 0 <= flip_at < len(chars) - len(FLIP) else None
-    lines = [ANSI.sub("", line).strip() for line in text.splitlines()]
-    lines = [line for line in lines if line and line != ">"]
+# Convert an original Python card object into information
+# that the HTML template can use to display the card.
+def make_card(card, hidden=False):
     return {
-        "player": hand_view(game, "player", False, True, None),
-        "dealer": hand_view(game, "dealer", hidden_now, revealed_before, flip),
-        "status": lines[-1] if lines else "",
+        "hidden": hidden,
+        "label": "Hidden card" if hidden else card.name,
+        "rank": RANKS.get(card.rank, card.rank),
+        "suit": SUITS.get(card.suit, ""),
+        "red": card.suit in ("Hearts", "Diamonds"),
+        "flip": None,
+        "style": "appear 0s 0s forwards",
     }
 
 
+# Get the cards and score for either the player or dealer.
+# Reads the hand directly from the original game's CARDHAND objects.
+def make_hand(game, name, hide_dealer_card=False):
+    hand = game.namespace[name]
+
+    # Convert each card into a format that can be displayed in HTML.
+    cards = [
+        make_card(card, hide_dealer_card and index == 1)
+        for index, card in enumerate(hand.hand)
+    ]
+
+    # Only count the dealer's first card when the second card is hidden.
+    visible_cards = hand.hand[:1] if hide_dealer_card else hand.hand
+
+    # Calculate the visible hand's score.
+    score = sum(card.value for card in visible_cards)
+    aces = sum(card.value == 11 for card in visible_cards)
+
+    # Adjust Aces from 11 to 1 if the hand would otherwise go over 21.
+    while score > 21 and aces:
+        score -= 10
+        aces -= 1
+
+    return {
+        "layers": [{
+            "cards": cards,
+            "style": "appear 0s 0s forwards",
+        }],
+        "scores": [{
+            "value": score,
+            "style": "show 0s 0s forwards",
+        }],
+    }
+
+
+# Prepare the complete blackjack table for the webpage.
+# Gets the player hand, dealer hand, and latest game message.
+def make_table(game):
+    ns = game.namespace
+
+    # Do not display the table until both hands exist.
+    if ns.get("player") is None or ns.get("dealer") is None:
+        return None
+
+    # Get all text printed by the original game.
+    output = "".join(game.output)
+
+    # Check whether the dealer's hidden card has been revealed.
+    hidden_card_drawn = output.rfind("draws a hidden card")
+    hidden_card_revealed = output.rfind("flips his hidden card")
+
+    hide_dealer_card = (
+        len(ns["dealer"].hand) > 1
+        and hidden_card_drawn > hidden_card_revealed
+        and not ns.get("eoeflag")
+    )
+
+    # Find the most recent non-empty game message.
+    status_lines = [
+        line.strip()
+        for line in ANSI.sub("", output).splitlines()
+        if line.strip() and line.strip() != ">"
+    ]
+
+    return {
+        "player": make_hand(game, "player"),
+        "dealer": make_hand(game, "dealer", hide_dealer_card),
+        "status": status_lines[-1] if status_lines else "",
+    }
+
+
+# Retrieve the current player's game session using Flask's session ID.
 def current_game():
     return games.get(session.get("game_id"))
 
 
-def new_game():
-    old = current_game()
-    if old:
-        old.stop()
-        games.pop(session["game_id"], None)
+# Create a new game session and give it a unique ID.
+def start_game():
     game_id = uuid.uuid4().hex
-    games[game_id] = GameSession()
+    game = GameSession()
+
+    # Save the new game so Flask can retrieve it later.
+    games[game_id] = game
     session["game_id"] = game_id
-    return games[game_id]
+
+    return game
 
 
+# Main page route.
+# Loads the current game and sends its information to index.html.
 @app.route("/")
 def index():
-    game = current_game() or new_game()
-    game.wait_for_prompt()
-    chars = game.step()
-    log, total = typed_log(chars)
+    game = current_game() or start_game()
+
+    # Wait until the game is ready for input or has finished.
+    game.wait_for_input()
+
     return render_template(
         "index.html",
-        log=log,
-        total=total,
+        log=format_log("".join(game.output)),
+        total=0,
         last_answer=game.last_answer,
-        table=table_view(game, chars),
+        table=make_table(game),
         finished=game.finished,
     )
 
 
+# Route that receives the player's answer from the HTML form.
 @app.route("/answer", methods=["POST"])
 def answer():
     game = current_game()
+
     if game and not game.finished:
-        game.send(request.form.get("line", "")[:200])
+        # Send the submitted answer to the original game's input() call.
+        game.send_answer(request.form.get("line", "")[:200])
+
+    # Return the player to the main game page.
     return redirect("/")
 
 
+# Route that starts a fresh game when the player clicks Deal Again.
 @app.route("/new", methods=["POST"])
 def restart():
-    new_game()
+    start_game()
     return redirect("/")
 
 
+# Only start the Flask development server when this file is run directly.
 if __name__ == "__main__":
     app.run(debug=True)

@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -11,16 +12,24 @@
     href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;600;700&family=Libre+Caslon+Display&display=swap"
     rel="stylesheet"
   />
+
+  {# Load the CSS file from the static folder. #}
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body>
+
+  {# This macro displays the cards in a hand. I can reuse it for the dealer and player. #}
   {% macro cards(hand) %}
     {% for layer in hand.layers %}
       <div class="layer" style="animation: {{ layer.style }}">
         {% for card in layer.cards %}
+
+          {# If the card is hidden, show the back of the card instead. #}
           {% if card.hidden %}
             <div class="card back" role="img" aria-label="{{ card.label }}" style="animation: {{ card.style }}"></div>
+
           {% else %}
+            {# Display the card's rank and suit. #}
             <div class="card{% if card.red %} red{% endif %}{% if card.flip is not none %} flip{% endif %}" role="img" aria-label="{{ card.label }}"
                  style="animation: {{ card.style }}{% if card.flip is not none %}; --f: {{ '%.2f' % card.flip }}s{% endif %}">
               <span class="corner" aria-hidden="true">{{ card.rank }}<span>{{ card.suit }}</span></span>
@@ -33,14 +42,20 @@
     {% endfor %}
   {% endmacro %}
 
+
+  {# This macro displays a hand's score. #}
   {% macro score(hand, who) %}
     <p class="score" aria-label="{{ who }} score: {{ hand.scores[-1].value if hand else 0 }}">
       <span class="score-label">Score</span>
       <span class="score-value">
+
+        {# Show the scores for the hand, or 0 if there is no hand yet. #}
         {% if hand %}{% for s in hand.scores %}<span class="win" style="animation: {{ s.style }}">{{ s.value }}</span>{% endfor %}{% else %}<span>0</span>{% endif %}
+
       </span>
     </p>
   {% endmacro %}
+
 
   <main class="game" aria-labelledby="game-title">
     <input type="checkbox" id="skip" class="skip-toggle" />
@@ -56,53 +71,86 @@
     </header>
 
     <section class="table" aria-label="Blackjack table">
+
+      {# Dealer section: display the dealer's score and cards. #}
       <section class="hand" aria-labelledby="dealer-title">
         <div class="hand-heading">
           <div>
             <h2 id="dealer-title">Dealer</h2>
             <p class="hand-description">Stands on 17</p>
           </div>
+
+          {# Use the score macro with the dealer's hand. #}
           {{ score(table.dealer if table else none, 'Dealer') }}
         </div>
+
         <div class="cards" aria-label="Dealer cards">
+          {# Only display the cards if table information is available. #}
           {% if table %}{{ cards(table.dealer) }}{% endif %}
         </div>
       </section>
 
+
+      {# Display the current status of the round. #}
       <div class="round-status" role="status">
         <p class="eyebrow">Round status</p>
         <strong class="ty" style="--d:{{ '%.2f' % total }}s">{{ table.status if table else "" }}</strong>
       </div>
 
+
+      {# Player section: display the player's score and cards. #}
       <section class="hand" aria-labelledby="player-title">
         <div class="hand-heading">
           <div>
             <h2 id="player-title">Your hand</h2>
           </div>
+
+          {# Reuse the score macro, but pass in the player's hand this time. #}
           {{ score(table.player if table else none, 'Your') }}
         </div>
+
         <div class="cards" aria-label="Your cards">
+          {# Reuse the cards macro to display the player's cards. #}
           {% if table %}{{ cards(table.player) }}{% endif %}
         </div>
       </section>
     </section>
 
+
+    {# This section displays the messages from the blackjack game. #}
     <section class="log" aria-label="Game text" style="--total:{{ '%.2f' % total }}s">
+
+      {# Show the skip option if there is animated output. #}
       {% if total > 0 %}<label for="skip" class="skip">Skip ›</label>{% endif %}
-      <pre>{% if last_answer is not none %}<span class="you">&gt; {{ last_answer }}</span>
-{% endif %}{{ log | safe }}<span class="caret" aria-hidden="true">▌</span></pre>
+
+      <pre>
+        {# Display the player's last answer if there is one. #}
+        {% if last_answer is not none %}<span class="you">&gt; {{ last_answer }}</span>
+        {% endif %}
+
+        {# Display the game log as HTML. #}
+        {{ log | safe }}<span class="caret" aria-hidden="true">▌</span>
+      </pre>
     </section>
 
+
+    {# Show a different button depending on whether the game is finished. #}
     <footer class="footer" id="answer">
       {% if finished %}
+
+        {# Let the player start a new game when the current one is finished. #}
         <form action="/new" method="post">
           <button class="deal-button" type="submit">Deal again</button>
         </form>
+
       {% else %}
+
+        {# Send the player's answer to Flask so the game can continue. #}
         <form class="answer" action="/answer" method="post">
           <input name="line" aria-label="Your answer" placeholder="Type your answer and press Enter" autocomplete="off" autofocus />
           <button class="deal-button" type="submit">Send</button>
         </form>
+
       {% endif %}
     </footer>
   </main>
